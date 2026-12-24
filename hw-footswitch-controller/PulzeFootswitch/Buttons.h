@@ -3,7 +3,8 @@
 // Up/Down, Connect, Tuner), LED control for the 4 preset-indicator LEDs.
 //
 // Every button is a plain single-tap input - there are no multi-button
-// gestures, so each switch does exactly one thing.
+// gestures, so each switch does exactly one thing. The one extra is a
+// long hold, which a caller can ask about with consumeHold().
 // ---------------------------------------------------------------------
 
 #pragma once
@@ -27,6 +28,10 @@ public:
   // pressed (edge-detected, debounced) - not "is currently held".
   bool wasPressed(ButtonId id) const;
 
+  // True once per press, when the button has been held down for holdMs.
+  // It stays false until the button is released and pressed again.
+  bool consumeHold(ButtonId id, uint32_t holdMs);
+
   void setLed(uint8_t fwIndex /* 0-3 */, bool on);
   void allLedsOff();
 
@@ -36,6 +41,8 @@ private:
     bool stableState = true;   // true = released (pull-up, active-low)
     bool lastRawState = true;
     bool edgeThisUpdate = false;
+    bool holdReported = false;
+    unsigned long pressedSinceMs = 0;
     unsigned long lastChangeMs = 0;
   };
 

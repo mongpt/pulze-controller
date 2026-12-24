@@ -19,8 +19,17 @@
 // D-/D+ (19,20), and the onboard RGB LED most S3 DevKitC boards wire
 // to GPIO48. Verify against your specific board's silkscreen.
 
-#define PIN_OLED_SDA      8
-#define PIN_OLED_SCL      9
+// 1.54" ST7789 colour LCD (240x240) on SPI. MISO is not wired (write-only
+// display) and the backlight (BL) pin is tied to 3.3V.
+#define PIN_LCD_SCK       12  // module pin SCL / SCK
+#define PIN_LCD_MOSI      11  // module pin SDA / MOSI
+#define PIN_LCD_CS        10
+#define PIN_LCD_DC        21
+#define PIN_LCD_RST       47  // module pin RES / RST
+
+// Battery sense: 18650 + -> R -> this pin -> R -> GND (two equal resistors).
+// GPIO1 is on ADC1, which has no conflict with BLE.
+#define PIN_BATTERY_ADC   1
 
 #define PIN_FW1           4   // preset 1 (bank offset 0)
 #define PIN_FW2           5   // preset 2 (bank offset 1)
@@ -28,13 +37,17 @@
 #define PIN_FW4           7   // preset 4 (bank offset 3)
 #define PIN_BANK_UP       15
 #define PIN_BANK_DOWN     16
-#define PIN_CONNECT       13  // tap: connect to / disconnect from the amp
+#define PIN_CONNECT       13  // tap: connect to the amp; hold: disconnect from it
 #define PIN_TUNER         14  // tap: tuner on / off (MIDI CC 55, same as the web app)
 
 #define PIN_LED1          17
 #define PIN_LED2          18
 #define PIN_LED3          39
 #define PIN_LED4          40
+
+// Onboard WS2812 RGB LED. Change to 38 if your board is marked RGB@IO38.
+#define PIN_ONBOARD_RGB   48
+#define ONBOARD_RGB_PCT   60   // white brightness, 0-100 (0 = off, saves battery)
 
 // ---- BLE: talking to the amp (central role) ---------------------------
 // Official BLE-MIDI UUIDs - identical on every BLE-MIDI device.
@@ -114,7 +127,16 @@ static const uint8_t PACKET_COMMIT[16] = {
 #define TUNER_ON_VALUE        100
 #define TUNER_OFF_VALUE       0
 
+#define LCD_SIZE_PX           240
+#define LCD_ROTATION          1    // 0-3, quarter turns
+#define LCD_SPI_MODE          SPI_MODE0 // try SPI_MODE2 or SPI_MODE3 if the picture is garbled
+
+#define BATTERY_DIVIDER_RATIO     2.0f // (R1 + R2) / R2 - 2.0 for two equal resistors
+#define BATTERY_SAMPLES_PER_READ  16   // ADC readings averaged into one measurement
+#define BATTERY_READ_INTERVAL_MS  2000
+
 #define DEBOUNCE_MS           30
+#define HOLD_TO_DISCONNECT_MS 3000 // hold Connect this long to drop the amp link
 #define LAST_USED_SETTLE_MS   5000  // wait this long with no further FW change before persisting
                                      // "last used preset" to NVS - avoids a write on every single
                                      // press during rapid switching. Sending to the amp itself is

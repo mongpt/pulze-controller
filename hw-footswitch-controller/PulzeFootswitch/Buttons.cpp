@@ -43,6 +43,8 @@ void Buttons::update() {
       b.stableState = raw;
       if (raw == false) { // transitioned to pressed
         b.edgeThisUpdate = true;
+        b.holdReported = false;
+        b.pressedSinceMs = now;
       }
     }
   }
@@ -50,6 +52,16 @@ void Buttons::update() {
 
 bool Buttons::wasPressed(ButtonId id) const {
   return _buttons[(size_t)id].edgeThisUpdate;
+}
+
+bool Buttons::consumeHold(ButtonId id, uint32_t holdMs) {
+  ButtonState& b = _buttons[(size_t)id];
+  bool isDown = (b.stableState == false);
+  if (!isDown || b.holdReported) return false;
+  if (millis() - b.pressedSinceMs < holdMs) return false;
+
+  b.holdReported = true;
+  return true;
 }
 
 void Buttons::setLed(uint8_t fwIndex, bool on) {

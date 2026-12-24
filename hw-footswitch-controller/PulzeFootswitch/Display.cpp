@@ -1,220 +1,353 @@
 #include "Display.h"
-#include "config.h"
-#include <Wire.h>
+#include "DisplayTheme.h"
+#include <SPI.h>
 #include <Adafruit_GFX.h>
-#include <Adafruit_SSD1306.h>
+#include <Adafruit_ST7789.h>
+#include <Fonts/FreeSans9pt7b.h>
+#include <Fonts/FreeSans12pt7b.h>
+#include <Fonts/FreeSansBold12pt7b.h>
+#include <Fonts/FreeSansBold24pt7b.h>
 
 Display display;
 
 namespace {
-  Adafruit_SSD1306 oled(128, 64, &Wire, -1);
 
-  // Discrete step scroll: moves SCROLL_STEP_PX every SCROLL_INTERVAL_MS,
-  // rather than a continuously-interpolated smooth scroll - matches a
-  // classic stepped marquee look. Timing is based on elapsed time, not
-  // how often this function happens to get called, so the visual speed
-  // stays consistent regardless of loop timing.
-  const int SCROLL_STEP_PX = 1;
-  const unsigned long SCROLL_INTERVAL_MS = 100;
-  const int SCROLL_GAP_PX = 24; // blank gap before the text repeats
+Adafruit_ST7789 lcd(&SPI, PIN_LCD_CS, PIN_LCD_DC, PIN_LCD_RST);
 
-  String scrollingText = "";
-  unsigned long scrollStartMs = 0;
+// ---- layout (pixels) -------------------------------------------------------
+// A name row is 29 px of content plus a 2 px line below it, so the last
+// row's line is the bottom edge of the frame.
 
-  void drawScrollingText(const String& text, int y, uint8_t textSize) {
-    oled.setTextSize(textSize);
+const int16_t SCREEN = LCD_SIZE_PX;
+const int16_t FRAME = 2;
+const int16_t TEXT_MARGIN = 10;
 
-    if (text.length() == 0) {
-      scrollingText = "";
-      return;
-    }
+const int16_t STATUS_ROW_H = 36;
+const int16_t STATUS_CONTENT_Y = FRAME;
+const int16_t STATUS_CONTENT_H = STATUS_ROW_H - FRAME;
 
-    int16_t x1, y1;
-    uint16_t w, h;
-    oled.getTextBounds(text, 0, 0, &x1, &y1, &w, &h);
+const int16_t BIG_ROW_Y = STATUS_ROW_H;
+const int16_t BIG_ROW_H = 80;
 
-    if ((int)w <= 128) {
-      oled.setCursor(0, y);
-      oled.print(text);
-      scrollingText = ""; // not scrolling - reset so a later long name starts fresh
-      return;
-    }
+const int16_t NAME_ROWS_Y = BIG_ROW_Y + BIG_ROW_H;
+const int16_t NAME_ROW_H = 31;
+const int16_t NAME_ROW_CONTENT_H = NAME_ROW_H - FRAME;
+const int16_t NAME_MAX_WIDTH = SCREEN - 2 * FRAME - 2 * TEXT_MARGIN;
 
-    if (text != scrollingText) {
-      scrollingText = text;
-      scrollStartMs = millis();
-    }
+static_assert(NAME_ROWS_Y + PRESETS_PER_BANK * NAME_ROW_H == LCD_SIZE_PX,
+              "rows must fill the screen exactly");
 
-    int totalWidth = (int)w + SCROLL_GAP_PX;
-    unsigned long elapsed = millis() - scrollStartMs;
-    unsigned long stepsElapsed = elapsed / SCROLL_INTERVAL_MS;
-    int offsetPx = (int)((stepsElapsed * SCROLL_STEP_PX) % (unsigned long)totalWidth);
+const int16_t BATTERY_BODY_W = 66;
+const int16_t BATTERY_BODY_H = 24;
+const int16_t BATTERY_NUB_W = 4;
+const int16_t BATTERY_NUB_H = 10;
+const int16_t BATTERY_CORNER_RADIUS = 6;
+const int16_t BATTERY_RIGHT_MARGIN = 8;
+const int16_t BATTERY_X =
+  SCREEN - FRAME - BATTERY_RIGHT_MARGIN - BATTERY_NUB_W - BATTERY_BODY_W;
+const int16_t STATUS_MAX_WIDTH = BATTERY_X - TEXT_MARGIN - 6;
 
-    int x = -offsetPx;
-    oled.setCursor(x, y);
-    oled.print(text);
-    oled.setCursor(x + totalWidth, y); // second copy, so it loops seamlessly
-    oled.print(text);
+const int16_t MESSAGE_HEADER_H = 44;
+const int16_t MESSAGE_BODY_FIRST_BASELINE = 80;
+const int16_t MESSAGE_LINE_H = 26;
+
+// Name and status text use the first font that fits, largest first.
+const GFXfont* const TEXT_FONTS[] = { &FreeSans12pt7b, &FreeSans9pt7b };
+
+// ---- what is on screen right now -------------------------------------------
+// Compared with each new view so only changed rows are redrawn.
+
+struct DrawnState {
+  bool valid = false;
+  AmpConnState ampState = AmpConnState::DISCONNECTED;
+  int8_t batteryPercent = -1;
+  bool tunerOn = false;
+  bool haveActive = false;
+  uint16_t activePage = 0;
+  uint8_t activeSlot = 0;
+  char names[PRESETS_PER_BANK][MAX_PRESET_NAME_LEN + 1] = {};
+  int8_t selectedRow = -1;
+  String messageKey; // title + body of the message screen on show; "" when none
+};
+
+DrawnState drawn;
+
+// ---- text measuring --------------------------------------------------------
+
+struct TextBounds {
+  int16_t x; // offset of the left edge from the cursor
+  int16_t y; // offset of the top edge from the baseline (negative = above)
+  uint16_t w;
+  uint16_t h;
+};
+
+TextBounds measure(const char* text) {
+  TextBounds bounds;
+  lcd.getTextBounds(text, 0, 0, &bounds.x, &bounds.y, &bounds.w, &bounds.h);
+  return bounds;
+}
+
+void useFont(const GFXfont* font, uint8_t size) {
+  lcd.setFont(font);
+  lcd.setTextSize(size);
+}
+
+// The same baseline for every string in a font, so text does not jump
+// up or down between rows when letters with tails come and go.
+int16_t centeredBaseline(int16_t rowY, int16_t rowH) {
+  TextBounds reference = measure("Ag");
+  return rowY + (rowH - (int16_t)reference.h) / 2 - reference.y;
+}
+
+// Chooses a font so the text fits, and shortens it with ".." only when
+// even the smallest font is too wide. Leaves the chosen font selected.
+String fitText(const char* text, int16_t maxWidth) {
+  String fitted(text);
+
+  for (const GFXfont* font : TEXT_FONTS) {
+    useFont(font, 1);
+    if (measure(fitted.c_str()).w <= maxWidth) return fitted;
+  }
+
+  while (fitted.length() > 1 && measure((fitted + "..").c_str()).w > maxWidth) {
+    fitted.remove(fitted.length() - 1);
+  }
+  return fitted + "..";
+}
+
+void drawRowText(const char* text, int16_t rowY, int16_t rowH, uint16_t color,
+                 int16_t maxWidth) {
+  String fitted = fitText(text, maxWidth);
+  lcd.setTextColor(color);
+  lcd.setCursor(TEXT_MARGIN, centeredBaseline(rowY, rowH));
+  lcd.print(fitted);
+}
+
+// ---- performance screen parts ----------------------------------------------
+
+void drawFrame() {
+  lcd.fillScreen(theme::background);
+
+  const uint16_t line = theme::accent;
+  lcd.fillRect(0, 0, SCREEN, FRAME, line);
+  lcd.fillRect(0, 0, FRAME, STATUS_ROW_H, line);
+  lcd.fillRect(SCREEN - FRAME, 0, FRAME, STATUS_ROW_H, line);
+
+  lcd.fillRect(0, NAME_ROWS_Y, FRAME, SCREEN - NAME_ROWS_Y, line);
+  lcd.fillRect(SCREEN - FRAME, NAME_ROWS_Y, FRAME, SCREEN - NAME_ROWS_Y, line);
+  for (uint8_t i = 0; i < PRESETS_PER_BANK; i++) {
+    lcd.fillRect(0, NAME_ROWS_Y + i * NAME_ROW_H + NAME_ROW_CONTENT_H, SCREEN, FRAME, line);
   }
 }
 
-bool Display::begin() {
-  Wire.begin(PIN_OLED_SDA, PIN_OLED_SCL);
-  if (!oled.begin(SSD1306_SWITCHCAPVCC, 0x3C)) {
-    Serial.println("[Display] SSD1306 init failed - check wiring/address (0x3C vs 0x3D)");
-    return false;
+const char* ampStatusText(AmpConnState state) {
+  switch (state) {
+    case AmpConnState::CONNECTED:    return "AMP: OK";
+    case AmpConnState::CONNECTING:   return "AMP: connecting";
+    case AmpConnState::SCANNING:     return "AMP: scanning";
+    case AmpConnState::DISCONNECTED: return "AMP: --";
   }
-  // Adafruit_GFX defaults to auto-wrapping text that overflows the
-  // screen width onto new lines - exactly wrong for a scrolling
-  // marquee, where overflowing text should just run off the edge for
-  // the scroll offset to reveal. Without this, a long preset name was
-  // wrapping onto extra lines instead of scrolling, producing a
-  // garbled, static-looking mess rather than a clean scroll.
-  oled.setTextWrap(false);
-  oled.clearDisplay();
-  oled.display();
-  return true;
+  return "AMP: --";
+}
+
+void drawBattery(int8_t percent) {
+  const int16_t centerY = STATUS_CONTENT_Y + STATUS_CONTENT_H / 2;
+  const int16_t bodyY = centerY - BATTERY_BODY_H / 2;
+  const uint16_t outline = theme::batteryOutline;
+
+  lcd.drawRoundRect(BATTERY_X, bodyY, BATTERY_BODY_W, BATTERY_BODY_H,
+                    BATTERY_CORNER_RADIUS, outline);
+  lcd.drawRoundRect(BATTERY_X + 1, bodyY + 1, BATTERY_BODY_W - 2, BATTERY_BODY_H - 2,
+                    BATTERY_CORNER_RADIUS - 1, outline);
+  lcd.fillRect(BATTERY_X + BATTERY_BODY_W, centerY - BATTERY_NUB_H / 2,
+               BATTERY_NUB_W, BATTERY_NUB_H, outline);
+
+  char label[8];
+  if (percent < 0) {
+    snprintf(label, sizeof(label), "--%%");
+  } else {
+    snprintf(label, sizeof(label), "%d%%", percent);
+  }
+
+  useFont(&FreeSans9pt7b, 1);
+  TextBounds bounds = measure(label);
+  lcd.setTextColor(theme::batteryText);
+  lcd.setCursor(BATTERY_X + (BATTERY_BODY_W - (int16_t)bounds.w) / 2 - bounds.x,
+                centeredBaseline(bodyY, BATTERY_BODY_H));
+  lcd.print(label);
+}
+
+void drawStatusRow(const PerformanceView& view) {
+  lcd.fillRect(FRAME, STATUS_CONTENT_Y, SCREEN - 2 * FRAME, STATUS_CONTENT_H,
+               theme::background);
+  drawRowText(ampStatusText(view.ampState), STATUS_CONTENT_Y, STATUS_CONTENT_H,
+              theme::statusText, STATUS_MAX_WIDTH);
+  drawBattery(view.batteryPercent);
+}
+
+void formatBigRowLabel(const PerformanceView& view, char* label, size_t size) {
+  if (view.tunerOn) {
+    snprintf(label, size, "TUNER");
+  } else if (!view.haveActive) {
+    snprintf(label, size, "--");
+  } else {
+    snprintf(label, size, "%u%c", (unsigned)view.activePage + 1, 'A' + view.activeSlot);
+  }
+}
+
+void drawBigRow(const PerformanceView& view) {
+  uint16_t fill = view.tunerOn ? theme::tunerBackground : theme::accent;
+  lcd.fillRect(0, BIG_ROW_Y, SCREEN, BIG_ROW_H, fill);
+
+  char label[8];
+  formatBigRowLabel(view, label, sizeof(label));
+
+  // Double size when it fits (e.g. "1A"); "TUNER" and long page numbers drop to normal.
+  useFont(&FreeSansBold24pt7b, 2);
+  TextBounds bounds = measure(label);
+  if (bounds.w > SCREEN - 2 * TEXT_MARGIN) {
+    useFont(&FreeSansBold24pt7b, 1);
+    bounds = measure(label);
+  }
+
+  lcd.setTextColor(theme::bigRowText);
+  lcd.setCursor((SCREEN - (int16_t)bounds.w) / 2 - bounds.x,
+                BIG_ROW_Y + (BIG_ROW_H - (int16_t)bounds.h) / 2 - bounds.y);
+  lcd.print(label);
+}
+
+void drawNameRow(uint8_t row, const PerformanceView& view) {
+  const char* name = view.names[row];
+  bool selected = (view.selectedRow == row);
+  uint16_t fill = selected ? theme::selectedBackground : theme::background;
+  uint16_t textColor = selected ? theme::selectedText : theme::presetText[row];
+
+  int16_t rowY = NAME_ROWS_Y + row * NAME_ROW_H;
+  lcd.fillRect(FRAME, rowY, SCREEN - 2 * FRAME, NAME_ROW_CONTENT_H, fill);
+
+  if (name && name[0]) {
+    drawRowText(name, rowY, NAME_ROW_CONTENT_H, textColor, NAME_MAX_WIDTH);
+  }
+}
+
+// ---- change detection ------------------------------------------------------
+
+const char* nameOrEmpty(const char* name) {
+  return name ? name : "";
+}
+
+bool statusRowChanged(const PerformanceView& view) {
+  return view.ampState != drawn.ampState || view.batteryPercent != drawn.batteryPercent;
+}
+
+bool bigRowChanged(const PerformanceView& view) {
+  if (view.tunerOn != drawn.tunerOn || view.haveActive != drawn.haveActive) return true;
+  return view.haveActive &&
+         (view.activePage != drawn.activePage || view.activeSlot != drawn.activeSlot);
+}
+
+bool nameRowChanged(uint8_t row, const PerformanceView& view) {
+  bool selectionChanged = (view.selectedRow == row) != (drawn.selectedRow == row);
+  return selectionChanged || strncmp(nameOrEmpty(view.names[row]), drawn.names[row], MAX_PRESET_NAME_LEN) != 0;
+}
+
+void rememberDrawn(const PerformanceView& view) {
+  drawn.valid = true;
+  drawn.messageKey = "";
+  drawn.ampState = view.ampState;
+  drawn.batteryPercent = view.batteryPercent;
+  drawn.tunerOn = view.tunerOn;
+  drawn.haveActive = view.haveActive;
+  drawn.activePage = view.activePage;
+  drawn.activeSlot = view.activeSlot;
+  drawn.selectedRow = view.selectedRow;
+  for (uint8_t i = 0; i < PRESETS_PER_BANK; i++) {
+    snprintf(drawn.names[i], sizeof(drawn.names[i]), "%s", nameOrEmpty(view.names[i]));
+  }
+}
+
+// ---- message screens (boot, transfer, error) -------------------------------
+
+void drawBodyLines(const char* body) {
+  useFont(&FreeSans9pt7b, 1);
+  lcd.setTextColor(theme::statusText);
+
+  int16_t baseline = MESSAGE_BODY_FIRST_BASELINE;
+  String remaining(body);
+  while (remaining.length() > 0) {
+    int newline = remaining.indexOf('\n');
+    String line = (newline < 0) ? remaining : remaining.substring(0, newline);
+
+    lcd.setCursor(TEXT_MARGIN, baseline);
+    lcd.print(line);
+    baseline += MESSAGE_LINE_H;
+
+    if (newline < 0) break;
+    remaining = remaining.substring(newline + 1);
+  }
+}
+
+void drawMessageScreen(const char* title, const char* body) {
+  String messageKey = String(title) + "\n" + body;
+  if (messageKey == drawn.messageKey) return; // already on screen; callers repeat every loop
+
+  drawn.valid = false; // the next performance screen starts from scratch
+  drawn.messageKey = messageKey;
+
+  lcd.fillScreen(theme::background);
+  lcd.fillRect(0, 0, SCREEN, MESSAGE_HEADER_H, theme::accent);
+
+  useFont(&FreeSansBold12pt7b, 1);
+  lcd.setTextColor(theme::bigRowText);
+  lcd.setCursor(TEXT_MARGIN, centeredBaseline(0, MESSAGE_HEADER_H));
+  lcd.print(title);
+
+  drawBodyLines(body);
+}
+
+} // namespace
+
+// ---- public API ------------------------------------------------------------
+
+bool Display::begin() {
+  // MISO (-1) and CS (-1) are not claimed here: the display is write-only,
+  // and the library drives the CS pin itself.
+  SPI.begin(PIN_LCD_SCK, -1, PIN_LCD_MOSI, -1);
+
+  lcd.init(LCD_SIZE_PX, LCD_SIZE_PX, LCD_SPI_MODE);
+  lcd.setRotation(LCD_ROTATION);
+  lcd.setTextWrap(false); // clip long text instead of wrapping it onto the next line
+  lcd.fillScreen(theme::background);
+  return true; // the library cannot report whether a display is actually attached
 }
 
 void Display::showBoot() {
-  oled.clearDisplay();
-  oled.setTextColor(SSD1306_WHITE);
-  oled.setTextSize(2);
-  oled.setCursor(10, 20);
-  oled.print("PULZE FW");
-  oled.setTextSize(1);
-  oled.setCursor(20, 44);
-  oled.print("starting up...");
-  oled.display();
+  drawMessageScreen("PULZE FW", "starting up...");
 }
 
-void Display::showPerformance(AmpConnState ampState, uint16_t bank, uint8_t offset,
-                               uint16_t totalBanks, const char* presetName, bool tunerOn) {
-  (void)offset;      // no longer used here - the 4 LEDs indicate the active footswitch now
-  (void)totalBanks;  // no longer shown - just "PAGE <n>" per the new design
+void Display::showPerformance(const PerformanceView& view) {
+  bool redrawAll = !drawn.valid;
+  if (redrawAll) drawFrame();
 
-  oled.clearDisplay();
-  oled.setTextColor(SSD1306_WHITE);
-
-  // ---- status line (unchanged) ----
-  oled.setTextSize(1);
-  oled.setCursor(0, 0);
-  switch (ampState) {
-    case AmpConnState::CONNECTED:    oled.print("AMP OK"); break;
-    case AmpConnState::CONNECTING:   oled.print("AMP: connecting"); break;
-    case AmpConnState::SCANNING:     oled.print("AMP: scanning"); break;
-    case AmpConnState::DISCONNECTED: oled.print("AMP: --"); break;
+  if (redrawAll || statusRowChanged(view)) drawStatusRow(view);
+  if (redrawAll || bigRowChanged(view)) drawBigRow(view);
+  for (uint8_t row = 0; row < PRESETS_PER_BANK; row++) {
+    if (redrawAll || nameRowChanged(row, view)) drawNameRow(row, view);
   }
 
-  oled.drawFastHLine(0, 10, 128, SSD1306_WHITE);
-
-  // ---- PAGE badge: biggest text on screen, inverted (solid fill,
-  // black text, simulated bold) - centered horizontally below the
-  // divider. "Bold" is faked by drawing the text twice with a 1px
-  // offset, since Adafruit_GFX's built-in font has no bold weight. ----
-  String pageText = "PAGE " + String(bank + 1);
-  oled.setTextSize(2);
-  int16_t bx1, by1;
-  uint16_t bw, bh;
-  oled.getTextBounds(pageText, 0, 0, &bx1, &by1, &bw, &bh);
-
-  const int padX = 6;
-  const int padY = 4;
-  int badgeW = (int)bw + padX * 2 + 1; // +1 to fit the bold-simulation offset
-  int badgeH = (int)bh + padY * 2;
-  int badgeX = (128 - badgeW) / 2;
-  if (badgeX < 0) badgeX = 0;
-  if (badgeX + badgeW > 128) badgeW = 128 - badgeX;
-  int badgeY = 14;
-
-  oled.fillRect(badgeX, badgeY, badgeW, badgeH, SSD1306_WHITE);
-  oled.setTextColor(SSD1306_BLACK);
-  oled.setCursor(badgeX + padX, badgeY + padY - by1);
-  oled.print(pageText);
-  oled.setCursor(badgeX + padX + 1, badgeY + padY - by1); // bold simulation
-  oled.print(pageText);
-  oled.setTextColor(SSD1306_WHITE); // restore for anything drawn after
-
-  // ---- preset name: smaller, scrolls automatically if it doesn't fit.
-  // Tuner takes over this row while active - that's the one state
-  // where the amp is deliberately NOT on the shown preset. ----
-  int nameY = badgeY + badgeH + 6;
-  if (tunerOn) {
-    drawScrollingText(String("TUNER"), nameY, 2);
-  } else {
-    drawScrollingText(presetName ? String(presetName) : String(""), nameY, 2);
-  }
-
-  oled.display();
-}
-
-void Display::showTransferWaiting() {
-  oled.clearDisplay();
-  oled.setTextColor(SSD1306_WHITE);
-  oled.setTextSize(1);
-  oled.setCursor(0, 0);
-  oled.println("TRANSFER MODE");
-  oled.drawFastHLine(0, 10, 128, SSD1306_WHITE);
-  oled.setCursor(0, 24);
-  oled.println("Waiting for");
-  oled.println("web app...");
-  oled.display();
+  rememberDrawn(view);
 }
 
 void Display::showReceiving() {
-  oled.clearDisplay();
-  oled.setTextColor(SSD1306_WHITE);
-  oled.setTextSize(1);
-  oled.setCursor(0, 0);
-  oled.println("TRANSFER MODE");
-  oled.drawFastHLine(0, 10, 128, SSD1306_WHITE);
-  oled.setTextSize(1);
-  oled.setCursor(10, 28);
-  oled.println("Receiving data");
-  oled.setCursor(10, 40);
-  oled.println("from app...");
-  oled.display();
-}
-
-void Display::showTransferProgress(uint16_t received, uint16_t total) {
-  oled.clearDisplay();
-  oled.setTextColor(SSD1306_WHITE);
-  oled.setTextSize(1);
-  oled.setCursor(0, 0);
-  oled.println("TRANSFER MODE");
-  oled.drawFastHLine(0, 10, 128, SSD1306_WHITE);
-  oled.setTextSize(2);
-  oled.setCursor(10, 28);
-  oled.print(received);
-  oled.print(" / ");
-  oled.print(total);
-  oled.display();
+  drawMessageScreen("TRANSFER", "Receiving data\nfrom app...");
 }
 
 void Display::showTransferDone(uint16_t count) {
-  oled.clearDisplay();
-  oled.setTextColor(SSD1306_WHITE);
-  oled.setTextSize(1);
-  oled.setCursor(0, 0);
-  oled.println("TRANSFER COMPLETE");
-  oled.drawFastHLine(0, 10, 128, SSD1306_WHITE);
-  oled.setTextSize(2);
-  oled.setCursor(0, 28);
-  oled.print(count);
-  oled.setTextSize(1);
-  oled.setCursor(0, 50);
-  oled.print("preset(s) saved");
-  oled.display();
+  char body[32];
+  snprintf(body, sizeof(body), "%u preset(s) saved", (unsigned)count);
+  drawMessageScreen("TRANSFER DONE", body);
 }
 
 void Display::showError(const char* message) {
-  oled.clearDisplay();
-  oled.setTextColor(SSD1306_WHITE);
-  oled.setTextSize(1);
-  oled.setCursor(0, 0);
-  oled.println("ERROR");
-  oled.drawFastHLine(0, 10, 128, SSD1306_WHITE);
-  oled.setCursor(0, 20);
-  oled.println(message);
-  oled.display();
+  drawMessageScreen("ERROR", message);
 }

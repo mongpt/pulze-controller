@@ -6,8 +6,9 @@
 // library at any time, no special mode needed on the footswitch side
 // for that. The BLE central connection to the amp (BleAmp) is
 // BUTTON-DRIVEN instead: tap the dedicated Connect footswitch to
-// connect, tap it again to disconnect. Bank Up/Down only ever change
-// the bank - there are no multi-button gestures.
+// connect, hold it for HOLD_TO_DISCONNECT_MS to disconnect (a hold, so
+// a stray tap cannot drop the amp mid-song). Bank Up/Down only ever
+// change the bank - there are no multi-button gestures.
 //
 // A dedicated Tuner footswitch toggles the amp's tuner over MIDI CC
 // 55, with the same rules as the web app's Tuner tile: tapping it
@@ -43,6 +44,7 @@
 #include "Settings.h"
 #include "Buttons.h"
 #include "Display.h"
+#include "Battery.h"
 #include "BleAmp.h"
 #include "BleTransfer.h"
 
@@ -164,8 +166,34 @@ static void bleTaskFn(void* /*param*/) {
 
 // ---- UI task (core 1) ----------------------------------------------------
 
+// The big row shows the footswitch last played (it only changes when a
+// footswitch is pressed), while the name rows show the page being viewed.
+static PerformanceView buildPerformanceView(
+  uint16_t viewedBank, uint16_t activeBank, uint8_t activeOffset, bool haveActive
+) {
+  PerformanceView view;
+  view.ampState = bleAmp.state();
+  view.batteryPercent = battery.percent();
+  view.haveActive = haveActive;
+  view.activePage = activeBank;
+  view.activeSlot = activeOffset;
+  view.tunerOn = bleAmp.isTunerOn();
+
+  // Same rule as the preset LEDs, plus: only on the page that holds the
+  // active preset, so browsing never highlights a preset that is not playing.
+  bool activeIsVisible = haveActive && viewedBank == activeBank;
+  if (activeIsVisible && !view.tunerOn) view.selectedRow = activeOffset;
+
+  for (uint8_t i = 0; i < PRESETS_PER_BANK; i++) {
+    const Preset* preset = presetStore.getByBankAndOffset(viewedBank, i);
+    view.names[i] = preset ? preset->name : nullptr;
+  }
+  return view;
+}
+
 static void uiTaskFn(void* /*param*/) {
   buttons.begin();
+  battery.begin();
 
   if (!display.begin()) {
     Serial.println("[main] display init failed - continuing without it");
@@ -189,6 +217,7 @@ static void uiTaskFn(void* /*param*/) {
 
   bool showingConnectRefusal = false;
   unsigned long connectRefusalUntil = 0;
+  bool connectPressStartedConnected = false;
 
   // The 4 preset LEDs are refreshed from state every loop rather than
   // poked on each press, because tuner state lives on the BLE task and
@@ -209,6 +238,7 @@ static void uiTaskFn(void* /*param*/) {
 
   for (;;) {
     buttons.update();
+    battery.update();
 
     // While actively receiving a transfer, show a dedicated message and
     // skip normal footswitch/bank handling entirely - the amp can't be
@@ -251,17 +281,29 @@ static void uiTaskFn(void* /*param*/) {
       }
     }
 
-    // Connect footswitch: toggles the amp connection.
+    // Connect footswitch: a tap connects to the amp. Disconnecting needs
+    // a hold of HOLD_TO_DISCONNECT_MS, so a stray tap cannot drop the amp.
     if (buttons.wasPressed(ButtonId::CONNECT)) {
-      if (bleAmp.isConnected()) {
-        BleRequest req{ BleRequestType::DISCONNECT_AMP, 0 };
-        xQueueSend(bleRequestQueue, &req, 0);
+      connectPressStartedConnected = bleAmp.isConnected();
+
+      if (connectPressStartedConnected) {
+        Serial.println("[main] Connect tapped while connected - hold to disconnect");
       } else if (bleTransfer.isAppConnected()) {
         Serial.println("[main] Connect ignored - app is currently connected");
         showingConnectRefusal = true;
         connectRefusalUntil = millis() + 2000;
       } else {
         BleRequest req{ BleRequestType::CONNECT_AMP, currentPresetIndex(activeBank, activeOffset, haveActive) };
+        xQueueSend(bleRequestQueue, &req, 0);
+      }
+    }
+    // Only a press that STARTED connected can disconnect. Otherwise a long
+    // press that starts the connection would drop it again as soon as it is up.
+    if (connectPressStartedConnected && buttons.consumeHold(ButtonId::CONNECT, HOLD_TO_DISCONNECT_MS)) {
+      connectPressStartedConnected = false;
+      if (bleAmp.isConnected()) {
+        Serial.println("[main] Connect held - disconnecting from the amp");
+        BleRequest req{ BleRequestType::DISCONNECT_AMP, 0 };
         xQueueSend(bleRequestQueue, &req, 0);
       }
     }
@@ -289,7 +331,7 @@ static void uiTaskFn(void* /*param*/) {
     }
 
     // A transfer just finished - show a brief confirmation, then reset
-    // the display back to the default "<bank>-<preset name>" view.
+    // the display back to the performance view.
     // Recomputed fresh (not just resumed from whatever bank/offset were
     // showing before the transfer) since the just-received library may
     // be a completely different size/order than what was there before -
@@ -319,17 +361,7 @@ static void uiTaskFn(void* /*param*/) {
     } else {
       showingConnectRefusal = false;
 
-      const Preset* shown = haveActive ? presetStore.getByBankAndOffset(bank, activeOffset) : nullptr;
-      bool activeIsInThisBank = haveActive && (bank == activeBank);
-
-      display.showPerformance(
-        bleAmp.state(),
-        bank,
-        activeIsInThisBank ? activeOffset : 0,
-        totalBanks,
-        activeIsInThisBank && shown ? shown->name : "",
-        tunerOn
-      );
+      display.showPerformance(buildPerformanceView(bank, activeBank, activeOffset, haveActive));
     }
 
     delay(10);
@@ -342,6 +374,12 @@ void setup() {
   Serial.begin(115200);
   delay(200);
   Serial.println("\n[main] Pulze Footswitch starting");
+
+  // Sent once at boot: the WS2812 latches this colour, so it adds no
+  // work or timing cost to the UI or BLE tasks.
+  uint8_t rgbPct = (ONBOARD_RGB_PCT > 100) ? 100 : ONBOARD_RGB_PCT;
+  uint8_t rgbLevel = (uint8_t)((255u * rgbPct + 50u) / 100u);
+  rgbLedWrite(PIN_ONBOARD_RGB, rgbLevel, rgbLevel, rgbLevel);
 
   settings.begin();
   presetStore.begin();

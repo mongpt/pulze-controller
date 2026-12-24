@@ -1,7 +1,8 @@
 # Pulze Footswitch Controller - Firmware
 
 ESP32-S3-N16R8 firmware: 8 footswitches (4 presets, Page Up/Down,
-Connect, Tuner) and a 128x64 I2C SSD1306 OLED, 4 status LEDs.
+Connect, Tuner), a 240x240 ST7789 colour LCD, 4 status LEDs, and a
+battery level read from an ADC pin.
 Connects directly to the Pulze Mini over BLE (no phone/PC bridge
 needed) to recall exact saved patches and toggle the amp tuner, and
 separately receives a curated preset library from the companion web
@@ -9,9 +10,11 @@ app over its own BLE connection.
 
 **Confirmed working on a real ESP32-S3-N16R8 board against a real
 Pulze Mini amp** - connecting, recalling presets, receiving a transfer
-from the web app, reconnecting after a drop, and the OLED/LED feedback
+from the web app, reconnecting after a drop, and the LED feedback
 have all been tested and verified on actual hardware, not just
-reviewed as code.
+reviewed as code. The ST7789 screen, the battery reading, and
+hold-to-disconnect are newer: they compile, but are not yet tested on
+hardware.
 
 ## Required libraries (Arduino Library Manager)
 
@@ -19,8 +22,8 @@ reviewed as code.
   `BleTransfer.cpp` also compiles when the boards package enables
   extended advertising; the on-air packet stays a legacy connectable
   advert either way.
-- **Adafruit_SSD1306**
-- **Adafruit_GFX**
+- **Adafruit ST7735 and ST7789 Library**
+- **Adafruit GFX Library** (installs with the library above)
 
 Board: **ESP32S3 Dev Module** (esp32 boards package by Espressif,
 **3.3.x** - the firmware is verified on that line; the 4.0.0 package
@@ -61,10 +64,19 @@ Connect and Tuner switches default to `PIN_CONNECT` / `PIN_TUNER` in
 
 LEDs: GPIO -> ~220-330 ohm resistor -> LED anode -> LED cathode -> GND.
 
-OLED: standard I2C SSD1306 module, SDA/SCL to the pins in `config.h`,
-VCC/GND to 3.3V/GND. If it doesn't init, the two most common causes are
-wrong I2C address (0x3C vs 0x3D - try both in `Display.cpp`) or SDA/SCL
-swapped.
+LCD: 1.54" 240x240 ST7789 module on SPI. Wire SCL/SCK, SDA/MOSI, CS,
+DC and RES/RST to the `PIN_LCD_*` pins in `config.h`, VCC to 3.3V, GND
+to GND, and tie **BL (backlight) to 3.3V**. MISO is not used. If the
+picture is garbled or blank, try `SPI_MODE2` or `SPI_MODE3` for
+`LCD_SPI_MODE` in `config.h` (some modules without a CS pin need it).
+If red and blue look swapped, swap them in `DisplayTheme.h`.
+
+Battery: two equal resistors as a divider, 18650 + -> R1 -> `PIN_BATTERY_ADC`
+-> R2 -> GND. A cell at 4.2V then gives 2.1V at the pin, inside the ADC
+range. Use 100k or higher for R1 and R2 so the divider drains little, and
+add a 100nF capacitor from the ADC pin to GND for a steady reading. If your
+resistors are not equal, set `BATTERY_DIVIDER_RATIO` in `config.h` to
+(R1 + R2) / R2. The percentage is an estimate from the cell voltage.
 
 ## Storage
 
@@ -111,7 +123,7 @@ platform limitation.
 
 ### First-time setup: building your preset library
 
-1. Power on the footswitch. The OLED shows the normal performance
+1. Power on the footswitch. The LCD shows the normal performance
    screen; the device is already advertising as **"Pulze Footswitch"**
    in the background, ready for the app.
 2. On the web app (phone or PC), tap **Connect to Footswitch** (in the
@@ -122,7 +134,7 @@ platform limitation.
    1, FW2 is footswitch 2, and so on. A page fills from FW1, so a page
    with two presets leaves footswitches 3 and 4 empty (they do
    nothing). The same preset can be on more than one page.
-4. Tap **Transfer to Footswitch**. The OLED switches to showing
+4. Tap **Transfer to Footswitch**. The LCD switches to showing
    "Receiving data from app" for the duration of the transfer, then
    briefly shows how many presets were saved, then returns to the
    normal performance screen.
@@ -134,13 +146,13 @@ transfer completely replaces what was there before, it doesn't merge.
 
 ### Everyday use: connecting to the amp and playing presets
 
-Every footswitch is a single tap. There are no hold or two-button
-gestures.
+Every footswitch is a single tap, except disconnecting from the amp,
+which needs a 3-second hold. There are no two-button gestures.
 
-1. **Tap the Connect footswitch.** The OLED shows `AMP: connecting`,
+1. **Tap the Connect footswitch.** The LCD shows `AMP: connecting`,
    then either connects or falls back to a brief scan if it's the
    first time (or the amp moved/changed address). Once connected, the
-   display shows `AMP OK` and the footswitch sends its selected preset
+   display shows `AMP: OK` and the footswitch sends its selected preset
    to the amp. The amp then matches the lit footswitch instead of
    staying on the preset it had before the connection.
    - If you tap Connect while the web app is still connected, the
@@ -152,9 +164,11 @@ gestures.
    that page does nothing.
 3. **Page Up / Page Down** move between pages without changing
    anything on the amp - just browsing.
-4. **Tap Connect again** to disconnect from the amp when you're done
-   (e.g., to go build/update the library from the app again).
-   Switching the amp off also drops the link. Within about 2 seconds
+4. **Hold Connect for 3 seconds** to disconnect from the amp when
+   you're done (e.g., to go build/update the library from the app
+   again). A short tap while connected does nothing, so a stray tap
+   cannot drop the amp. The time is `HOLD_TO_DISCONNECT_MS` in
+   `config.h`. Switching the amp off also drops the link. Within about 2 seconds
    the status line returns to `AMP: --`.
 
 ### Tuner
@@ -162,35 +176,39 @@ gestures.
 The Tuner footswitch mirrors the web app's Tuner tile (MIDI CC 55 on
 channel 0, value 100 = on, 0 = off):
 
-- **Tap Tuner** while connected - the amp tuner turns on. The OLED
-  preset-name row shows `TUNER` and all 4 preset LEDs go dark.
+- **Tap Tuner** while connected - the amp tuner turns on. The big row
+  turns purple and shows `TUNER`, and all 4 preset LEDs go dark.
 - **Tap Tuner again** - tuner off, and the last active preset is
-  re-sent so the amp lands back on that tone. The LED and name return.
+  re-sent so the amp lands back on that tone. The LED and the big row
+  (for example `1A`) return.
 - **Tap any preset footswitch while the tuner is on** - tuner off
   first, then that preset loads.
 - Tuner does nothing while disconnected from the amp. Disconnecting
   (or an amp drop) clears the tuner state, since the amp does not
   remember it across connections.
 
-### Reading the OLED
+### Reading the LCD
 
-- **Top row**: amp connection status (`AMP OK` / `AMP: connecting` /
-  `AMP: scanning` / `AMP: --`).
-- **Large inverted badge**: `PAGE <n>` - which page you're currently
-  viewing. The number of pages is set in the web app.
-- **Line below the badge**: the name of the active preset, if it's on
-  the page you're currently viewing, or `TUNER` while the tuner is on.
-  If the name is wider than the screen, it scrolls left automatically
-  (1px every 100ms) rather than getting cut off. If you've navigated
-  to a *different* page than the one the active preset lives on, this
-  line is blank - the footswitch LEDs are what actually tell you which
-  of the 4 in the current page (if any) is active, not this line.
+- **Top row**: amp connection status (`AMP: OK` / `AMP: connecting` /
+  `AMP: scanning` / `AMP: --`) and the battery percentage.
+- **Big row**: the page and footswitch last played, for example `1A` =
+  page 1, footswitch A (A to D are footswitches 1 to 4). It shows `--`
+  until a preset is played, and `TUNER` while the tuner is on. It only
+  changes when you press a preset footswitch, not when you change page.
+- **Four rows below**: the preset names on the page you are viewing,
+  top to bottom = footswitches A to D. An empty footswitch has a blank
+  row. A name that is too wide uses a smaller font, then ends in `..`.
+  The selected preset has a dark bar with white text. The bar is hidden
+  while the tuner is on, or while you view a page other than the one
+  in the big row.
+  Change page and these rows change at once, while the big row still
+  shows the last played footswitch (which may be on another page).
 
 ### What the LEDs mean
 
 Each of the 4 preset LEDs lights up only when that footswitch's preset
 on the *currently active* page is the one last sent to the amp. They
 don't indicate anything about whichever page you happen to be
-browsing/viewing if it's different from the active one - only the
-OLED's preset-name line (or its blankness) tells you that. All 4 LEDs
-are off while the tuner is on.
+browsing/viewing if it's different from the active one - the big row
+on the LCD tells you which page and footswitch were last played. All 4
+LEDs are off while the tuner is on.
