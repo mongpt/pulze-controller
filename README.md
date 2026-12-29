@@ -96,7 +96,7 @@ saved preset and is never sent to the footswitch.
   take the patch off every page.
 - The trash icon in Patches deletes a patch permanently.
 - **Reset to defaults** replaces the whole library with the built-in
-  16 patches. Export first if you want to keep your work.
+  patches. Export first if you want to keep your work.
 
 ### Capture a new patch
 
